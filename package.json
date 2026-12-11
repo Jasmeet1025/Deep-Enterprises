@@ -4,9 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "db:check": "node --env-file=.env scripts/check-db.js"
+    "db:check": "node --env-file=.env scripts/check-db.js",
+    "dev": "node --env-file=.env scripts/dev.js",
+    "user:add": "node --env-file=.env scripts/add-user.js",
+    "test": "node --env-file=.env --test tests/*.test.js"
   },
   "dependencies": {
-    "mongodb": "^7.10.0"
+    "mongodb": "^7.10.0",
+    "pdfkit": "^0.21.0"
   }
 }
