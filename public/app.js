@@ -34,14 +34,34 @@ const select = (props, options, value) => h('select', props, options.map(([v, la
   option.selected = v === value;
   return option;
 }));
+// One drawn set, so every icon has the same weight.
+const ICONS = {
+  overview: 'M5 6.5h12.5V9M5 6.5A1.5 1.5 0 0 0 5 9h14v10H5a1.5 1.5 0 0 1-1.5-1.5V8M15.5 14h.01',
+  bills: 'M6 3.5h12v17l-2.4-1.7-2.4 1.7h-2.4l-2.4-1.7L6 20.5zM9.5 8.5h5M9.5 12.5h5',
+  income: 'M12 4v11M7.5 10.5 12 15l4.5-4.5M4.5 19.5h15',
+  inventory: 'M4 8l8-4 8 4v8l-8 4-8-4zM4 8l8 4 8-4M12 12v8',
+  sites: 'M3 20.5h18M5 20.5V6l8-2.5v17M13 9.5h6v11M8 9.5h2M8 13h2M8 16.5h2M16 13.5h.01M16 17h.01',
+  alert: 'M12 4 2.8 20h18.4zM12 10v4.5M12 17.2h.01',
+};
+function icon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  path.setAttribute('d', ICONS[name]);
+  svg.append(path);
+  return svg;
+}
+const skeleton = () => h('div', { class: 'skeleton', role: 'status', 'aria-label': 'Loading' }, h('i'), h('i'), h('i'), h('i'));
 const field = (label, input, cls) => h('label', { class: cls }, label, input);
 
 let toastTimer;
 function toast(message) {
   toastBox.textContent = message;
-  toastBox.classList.add('show');
+  toastBox.hidePopover();
+  toastBox.showPopover();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastBox.classList.remove('show'), 4500);
+  toastTimer = setTimeout(() => toastBox.hidePopover(), 5000);
 }
 
 async function api(method, path, body, retries = method === 'GET' ? 1 : 0) {
@@ -157,25 +177,48 @@ function signedOut() {
   showLogin();
 }
 
-// Runs an action with its button disabled, so a double tap cannot repeat it.
+// Runs an action with its button disabled, so a double tap cannot repeat it. If the
+// connection is slow the button says so.
 const busy = (action) => async (event) => {
   event.preventDefault();
   const button = event.submitter ?? event.currentTarget;
   if (button.disabled) return;
+  const label = button.textContent;
+  const waiting = 'Please wait…';
   button.disabled = true;
-  try { await action(event); } catch (err) { toast(err.message); } finally { button.disabled = false; }
+  const timer = setTimeout(() => {
+    button.style.minWidth = `${button.offsetWidth}px`;
+    button.textContent = waiting;
+  }, 250);
+  try { await action(event); } catch (err) { toast(err.message); } finally {
+    clearTimeout(timer);
+    button.disabled = false;
+    if (button.textContent === waiting) button.textContent = label;
+  }
 };
 
-// The form closes only once the screen behind it is up to date, so nobody can tap an outdated entry.
-function openForm({ title, body, save, saveLabel = 'Save', remove }) {
+function openForm({ title, body, save, saveLabel = 'Save', remove, keepsNothing }) {
+  let changed = false;
+  let working = false;
   const dialog = h('dialog', { 'aria-label': title });
   const close = () => dialog.close();
-  dialog.append(h('form', { onsubmit: busy(async () => { if ((await save()) !== false) { render(); close(); } }) },
-    h('div', { class: 'row between' }, h('h2', null, title), h('button', { type: 'button', onclick: close }, 'Close')),
+  const askToClose = (event) => {
+    event.preventDefault();
+    if (working) return toast('Still working. Please wait a moment.');
+    if (!changed || keepsNothing || confirm('Close without saving? What you entered will be lost.')) close();
+  };
+  // The form closes only once the screen behind it is up to date, so nobody can tap an outdated entry.
+  const run = (action) => busy(async () => {
+    working = true;
+    try { if ((await action()) !== false) { render(); close(); } } finally { working = false; }
+  });
+  dialog.append(h('form', { onsubmit: run(save), oninput: () => { changed = true; } },
+    h('div', { class: 'head' }, h('h2', null, title), h('button', { type: 'button', onclick: askToClose }, 'Close')),
     body,
     h('div', { class: 'actions' },
-      remove && h('button', { type: 'button', class: 'danger', onclick: busy(async () => { if ((await remove()) !== false) { render(); close(); } }) }, 'Delete'),
+      remove && h('button', { type: 'button', class: 'danger', onclick: run(remove) }, 'Delete'),
       h('button', { class: 'primary' }, saveLabel))));
+  dialog.addEventListener('cancel', askToClose);
   dialog.addEventListener('close', () => dialog.remove());
   document.body.append(dialog);
   dialog.showModal();
@@ -189,14 +232,14 @@ const peopleList = () => h('datalist', { id: 'people' }, state.people.map((p) =>
 function showLogin() {
   const username = h('input', { autocomplete: 'username', autocapitalize: 'none', required: true });
   const password = h('input', { type: 'password', autocomplete: 'current-password', required: true });
-  app.replaceChildren(h('div', { class: 'login' }, h('form', {
-    class: 'card',
+  delete app.dataset.view;
+  app.replaceChildren(h('main', { class: 'gate' }, h('form', {
     onsubmit: busy(async () => {
       await change('POST', 'login', { username: username.value, password: password.value });
       loadedAt = Date.now();
       render();
     }),
-  }, h('h1', null, 'Deep Enterprises'), field('Username', username), field('Password', password), h('button', { class: 'primary' }, 'Sign in'))));
+  }, h('div', null, h('h1', null, 'Deep Enterprises'), h('p', { class: 'muted' }, 'Sign in to see bills, paybacks and stock.')), field('Username', username), field('Password', password), h('button', { class: 'primary' }, 'Sign in'))));
 }
 
 const VIEWS = {
@@ -210,10 +253,10 @@ const allowedViews = () => Object.keys(VIEWS).filter((v) => v === 'sites' || (st
 
 function showLoadError(err) {
   const retry = h('button', { onclick: busy(async () => { await load(); render(); }) }, 'Try again');
-  const box = h('div', { class: 'card' }, h('p', { class: 'bad' }, err.message), h('div', { class: 'row' }, retry));
-  const main = app.querySelector('main');
-  if (main) main.replaceChildren(box);
-  else app.replaceChildren(h('div', { class: 'login' }, box));
+  const message = [h('h1', null, 'Could not load'), h('p', null, err.message), h('div', { class: 'row' }, retry)];
+  const shell = app.querySelector('.shell');
+  if (shell) app.querySelector('main').replaceChildren(h('section', { class: 'panel' }, message));
+  else app.replaceChildren(h('main', { class: 'gate' }, h('div', { class: 'box' }, message)));
 }
 
 // Draws the current screen from data already in memory.
@@ -226,14 +269,14 @@ function render() {
   const scroll = app.dataset.view === view ? scrollY : 0;
   app.dataset.view = view;
   app.replaceChildren(
-    h('header', { class: 'top' },
-      h('div', { class: 'bar' },
-        state.sites.length
-          ? select({ 'aria-label': 'Site', onchange: (e) => open(e.target.value, state.date) }, state.sites.map((s) => [s._id, s.name]), state.site?._id)
-          : h('strong', null, 'Deep Enterprises'),
-        h('button', { class: 'link', onclick: busy(async () => { await api('POST', 'logout'); signedOut(); }) }, 'Sign out')),
-      h('nav', null, views.map((v) => h('a', { href: `#/${v}`, 'aria-current': v === view && 'page' }, VIEWS[v][0])))),
-    h('main', null, state.data ? VIEWS[view][1](state.data) : h('p', { class: 'muted', role: 'status' }, 'Loading…')));
+    h('header', { class: 'shell' },
+      h('p', { class: 'brand' }, 'Deep Enterprises'),
+      state.sites.length
+        ? select({ 'aria-label': 'Site', onchange: (e) => open(e.target.value, state.date) }, state.sites.map((s) => [s._id, s.name]), state.site?._id)
+        : h('strong', null, 'No sites yet'),
+      h('nav', { 'aria-label': 'Main' }, views.map((v) => h('a', { href: `#/${v}`, 'aria-current': v === view && 'page' }, icon(v), VIEWS[v][0]))),
+      h('button', { class: 'link', onclick: busy(async () => { await api('POST', 'logout'); signedOut(); }) }, 'Sign out')),
+    h('main', { class: view }, state.data ? VIEWS[view][1](state.data) : h('section', { class: 'panel' }, skeleton())));
   scrollTo(0, scroll);
 }
 addEventListener('hashchange', render);
@@ -242,53 +285,53 @@ addEventListener('hashchange', render);
 
 function viewOverview({ summary: s, bills }) {
   const owedTotal = round(s.people.reduce((sum, p) => sum + Math.max(p.owed, 0), 0));
-  const tile = (label, value, cls) => h('div', null, h('span', { class: 'muted small' }, label), h('strong', { class: cls }, rupees(value)));
+  const sum = (label, value, cls, rowCls) => h('div', { class: rowCls }, h('dt', null, label), h('dd', { class: `num ${cls ?? ''}` }, rupees(value)));
   return [
-    h('div', { class: 'totals' },
-      tile('Total spent', s.spent), tile('Received from client', s.received),
-      tile(s.profit < 0 ? 'Loss so far' : 'Profit', s.profit, s.profit < 0 ? 'bad' : 'good'),
-      tile('Cash left after paybacks', s.cash, s.cash < 0 ? 'bad' : '')),
-
-    h('section', { class: 'card' },
-      h('div', { class: 'row between' }, h('h2', null, 'Who needs to be paid back'),
-        h('button', { class: 'primary', onclick: () => paybackForm(s) }, 'Record payback')),
-      s.people.length ? h('div', { class: 'scroll' }, h('table', null,
-        h('thead', null, h('tr', null, h('th', null, 'Person'), h('th', { class: 'num' }, 'Paid for bills'), h('th', { class: 'num' }, 'Paid back'), h('th', { class: 'num' }, 'To be paid'))),
-        h('tbody', null, s.people.map((p) => h('tr', null, h('td', null, p.name), h('td', { class: 'num' }, rupees(p.paid)), h('td', { class: 'num' }, rupees(p.repaid)),
-          h('td', { class: 'num' }, p.owed < 0 ? h('span', { class: 'bad' }, `${rupees(-p.owed)} overpaid`) : h('strong', null, rupees(p.owed)))))),
-        h('tfoot', null, h('tr', null, h('td', { colspan: 3 }, 'Total to be paid'), h('td', { class: 'num' }, rupees(owedTotal))))))
-        : h('p', { class: 'muted' }, 'Add bills with who paid them, and the amounts will show here.')),
-
-    s.incomplete.length > 0 && h('section', { class: 'card' }, h('h2', null, 'Bills with no payer recorded'),
-      h('p', { class: 'muted small' }, 'These amounts are not in the list above until you say who paid.'),
-      h('ul', { class: 'entries' }, s.incomplete.map((b) => h('li', null, h('button', { class: 'entry', onclick: () => billForm(bills.find((x) => x._id === b._id)) },
-        h('span', null, `${showDay(b.date)} · ${b.vendor || b.ref || 'No shop name'}`), h('span', { class: 'num bad' }, `${rupees(b.missing)} missing`)))))),
-
-    s.repayments.length > 0 && h('section', { class: 'card' }, h('h2', null, 'Paybacks made'),
-      h('ul', { class: 'entries' }, s.repayments.map((r) => h('li', null, h('button', { class: 'entry', onclick: () => paybackForm(s, r) },
-        h('span', null, `${showDay(r.date)} · ${r.person}`, r.notes && h('span', { class: 'muted' }, ` · ${r.notes}`)), h('span', { class: 'num' }, rupees(r.amount))))))),
-
-    s.categories.length > 0 && h('section', { class: 'card' }, h('h2', null, 'Spending by category'),
-      h('table', null, h('tbody', null, s.categories.map((c) => h('tr', null, h('td', null, c.name), h('td', { class: 'num' }, rupees(c.amount))))))),
+    h('div', null,
+      h('section', { class: 'panel owed' },
+        h('div', { class: 'head' }, h('h1', null, 'Who needs to be paid back'), h('p', { class: 'total' }, rupees(owedTotal))),
+        s.people.length ? h('ul', { class: 'people' }, s.people.map((p) => h('li', null,
+          h('div', null, h('p', { class: 'name' }, p.name), h('p', { class: 'muted small' }, `Paid ${rupees(p.paid)} for bills${p.repaid ? `, got back ${rupees(p.repaid)}` : ''}`)),
+          h('p', { class: `num amount ${p.owed < 0 ? 'bad' : ''}` }, rupees(Math.abs(p.owed))),
+          p.owed > 0 ? h('button', { 'aria-label': `Pay ${p.name}`, onclick: () => paybackForm(s, null, p) }, 'Pay')
+            : h('p', { class: `settled ${p.owed < 0 ? 'bad' : ''}` }, p.owed < 0 ? 'Overpaid' : 'Settled'))))
+          : h('p', { class: 'empty' }, 'Nobody is owed anything yet. When you add a bill and say who paid, their amount appears here.')),
+      s.incomplete.length > 0 && h('section', { class: 'panel missing' }, h('h2', null, icon('alert'), 'Who paid for these?'),
+        h('p', null, 'Not counted above until you add who paid.'),
+        h('ul', { class: 'entries' }, s.incomplete.map((b) => h('li', null, h('button', { class: 'entry', onclick: () => billForm(bills.find((x) => x._id === b._id)) },
+          h('span', null, `${b.vendor || b.ref || 'No shop name'}, ${showDay(b.date)}`), h('span', { class: 'num' }, rupees(b.missing))))))),
+      s.repayments.length > 0 && h('section', { class: 'panel' }, h('h2', null, 'Paybacks made'),
+        h('ul', { class: 'entries' }, s.repayments.map((r) => h('li', null, h('button', { class: 'entry', onclick: () => paybackForm(s, r) },
+          h('span', null, r.person, h('br'), h('span', { class: 'muted small' }, [showDay(r.date), r.notes].filter(Boolean).join(', '))), h('span', { class: 'num' }, rupees(r.amount)))))))),
+    h('div', null,
+      h('section', { class: 'panel' }, h('h2', null, 'Money for this job'),
+        h('dl', { class: 'sums' },
+          sum('Received from client', s.received), sum('Spent on bills', s.spent),
+          sum(s.profit < 0 ? 'Loss so far' : 'Profit', s.profit, s.profit < 0 ? 'bad' : 'good', 'result'),
+          s.repaid > 0 && sum('Paid back to people', s.repaid),
+          sum('Cash left after paybacks', s.cash, s.cash < 0 ? 'bad' : '')),
+        s.received === 0 && h('p', { class: 'muted small' }, 'No client payment is recorded yet. Add one under Income.')),
+      s.categories.length > 0 && h('section', { class: 'panel' }, h('h2', null, 'Spending by category'),
+        h('dl', { class: 'sums' }, s.categories.map((c) => sum(c.name, c.amount))))),
   ];
 }
 
-function paybackForm(summary, entry) {
+function paybackForm(summary, entry, owedPerson) {
   const requestId = crypto.randomUUID();
   const owedTo = (name) => {
     const p = summary.people.find((x) => x.name.toLowerCase() === name.trim().replace(/\s+/g, ' ').toLowerCase());
     const before = entry && p && p.name.toLowerCase() === entry.person.toLowerCase() ? entry.amount : 0;
     return round((p?.owed ?? 0) + before);
   };
-  const person = h('input', { list: 'people', required: true, value: entry?.person ?? '', oninput: show });
-  const amount = h('input', { type: 'number', min: '0.01', step: '0.01', inputmode: 'decimal', required: true, value: entry?.amount ?? '' });
+  const person = h('input', { list: 'people', required: true, value: entry?.person ?? owedPerson?.name ?? '', oninput: show });
+  const amount = h('input', { type: 'number', min: '0.01', step: '0.01', inputmode: 'decimal', required: true, value: entry?.amount ?? owedPerson?.owed ?? '' });
   const date = h('input', { type: 'date', required: true, value: entry?.date ?? today() });
   const notes = h('input', { value: entry?.notes ?? '', placeholder: 'UPI, cash…' });
   const hint = h('p', { class: 'muted small' });
   function show() { hint.textContent = person.value.trim() ? `To be paid: ${rupees(owedTo(person.value))}` : ''; }
   show();
   openForm({
-    title: entry ? 'Edit payback' : 'Record payback',
+    title: entry ? 'Edit payback' : 'Record payback', saveLabel: 'Save payback',
     body: [peopleList(), h('div', { class: 'fields' }, field('Paid to', person), field('Amount (₹)', amount), field('Date', date), field('Notes', notes)), hint],
     save: async () => {
       const owed = owedTo(person.value);
@@ -307,7 +350,7 @@ function paybackForm(summary, entry) {
 // ---- Bills ----
 
 function viewBills({ bills }) {
-  const results = h('ul', { class: 'entries' });
+  const results = h('div');
   const count = h('p', { class: 'muted small' });
   const show = (query) => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -316,22 +359,30 @@ function viewBills({ bills }) {
       return words.every((w) => all.includes(w));
     });
     count.textContent = `${found.length} ${found.length === 1 ? 'bill' : 'bills'} · ${rupees(round(found.reduce((s, b) => s + b.total, 0)))}`;
-    results.replaceChildren(...found.map((b) => {
-      const missing = round(b.total - b.payments.reduce((s, p) => s + p.amount, 0));
-      return h('li', null, h('button', { class: 'entry', onclick: () => billForm(b) },
-        h('span', null, h('strong', null, b.vendor || b.category), ' ', b.noBill && h('span', { class: 'tag' }, 'No bill'), ' ', missing > 0 && h('span', { class: 'tag alert' }, 'Payer missing'),
-          h('br'), h('span', { class: 'small' }, b.items.map((i) => i.name).join(', ')),
-          h('br'), h('span', { class: 'muted small' }, `${showDay(b.date)}${b.payments.length ? ` · Paid by ${b.payments.map((p) => p.person).join(', ')}` : ''}${b.photoId ? ' · Photo' : ''}`)),
-        h('span', { class: 'num' }, rupees(b.total))));
-    }));
-    if (!found.length) results.append(h('li', { class: 'muted' }, bills.length ? 'No bills match that search.' : 'No bills yet. Use “Add bill” to start.'));
+    const months = Map.groupBy(found, (b) => b.date.slice(0, 7));
+    const monthName = (m) => new Date(`${m}-01T00:00:00`).toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
+    const shortMonth = (d) => new Date(`${d}T00:00:00`).toLocaleDateString('en-IN', { month: 'short' });
+    results.replaceChildren(...[...months].flatMap(([month, group]) => [
+      h('h2', { class: 'month' }, monthName(month), h('span', { class: 'num' }, rupees(round(group.reduce((s, b) => s + b.total, 0))))),
+      h('ul', { class: 'entries' }, group.map((b) => {
+        const missing = round(b.total - b.payments.reduce((s, p) => s + p.amount, 0));
+        return h('li', null, h('button', { class: 'entry', onclick: () => billForm(b) },
+          h('span', { class: 'day' }, Number(b.date.slice(8)), h('small', null, shortMonth(b.date))),
+          h('span', { class: 'grow' },
+            h('span', { class: 'title' }, b.vendor || b.category, b.noBill && h('span', { class: 'tag' }, 'No bill'), missing > 0 && h('span', { class: 'tag alert' }, 'Payer missing')),
+            h('span', { class: 'small' }, b.items.length > 3 ? `${b.items.slice(0, 3).map((i) => i.name).join(', ')} and ${b.items.length - 3} more` : b.items.map((i) => i.name).join(', ')),
+            h('br'), h('span', { class: 'muted small' }, [b.payments.length && `Paid by ${b.payments.map((p) => p.person).join(', ')}`, b.photoId && 'photo saved'].filter(Boolean).join(', '))),
+          h('span', { class: 'num' }, rupees(b.total))));
+      })),
+    ]));
+    if (!found.length) results.append(h('p', { class: 'empty' }, bills.length ? 'No bills match. Try a shop, an item, a person or an amount.' : 'No bills yet. Add the first one with its photo and who paid.'));
   };
   show(state.search);
-  return [h('section', { class: 'card' },
-    h('div', { class: 'row between' }, h('h1', null, 'Bills'), h('div', { class: 'row' },
+  return [h('section', { class: 'panel' },
+    h('div', { class: 'head' }, h('h1', null, 'Bills'), h('div', { class: 'row' },
       bills.length > 0 && h('button', { onclick: billsPdfForm }, 'Download PDF'),
       h('button', { class: 'primary', onclick: () => billForm() }, 'Add bill'))),
-    h('input', { type: 'search', placeholder: 'Search shop, item, person, date or amount', 'aria-label': 'Search bills', value: state.search, oninput: (e) => { state.search = e.target.value; show(state.search); } }),
+    h('input', { type: 'search', placeholder: 'Search shop, item or person', 'aria-label': 'Search bills', value: state.search, oninput: (e) => { state.search = e.target.value; show(state.search); } }),
     count, results)];
 }
 
@@ -354,10 +405,10 @@ function billForm(bill) {
   const noBill = h('input', { type: 'checkbox' });
   noBill.checked = bill?.noBill ?? false;
   const notes = h('textarea', { value: bill?.notes ?? '' });
-  const totalText = h('strong');
+  const totalText = h('strong', { class: 'total num' });
   const unpaid = h('p', { class: 'small' });
-  const lines = h('div', { class: 'card' });
-  const payers = h('div', { class: 'card' });
+  const lines = h('div', { class: 'group' });
+  const payers = h('div', { class: 'group' });
   const photoInput = h('input', { type: 'file', accept: 'image/*' });
   const removePhoto = h('input', { type: 'checkbox' });
 
@@ -407,7 +458,7 @@ function billForm(bill) {
   (bill?.payments ?? []).forEach(addPayer);
 
   openForm({
-    title: bill ? 'Edit bill' : 'Add bill',
+    title: bill ? 'Edit bill' : 'Add bill', saveLabel: 'Save bill',
     body: [
       peopleList(), h('datalist', { id: 'categories' }, CATEGORIES.map((c) => h('option', { value: c }))),
       h('div', { class: 'fields' }, field('Date', date), field('Shop', vendor), field('Category', category), field('Reference', ref)),
@@ -440,12 +491,12 @@ function billForm(bill) {
 // ---- Income ----
 
 function viewIncome({ income: entries }) {
-  return [h('section', { class: 'card' },
-    h('div', { class: 'row between' }, h('h1', null, 'Income'), h('button', { class: 'primary', onclick: () => incomeForm() }, 'Add income')),
+  return [h('section', { class: 'panel' },
+    h('div', { class: 'head' }, h('h1', null, 'Income'), h('button', { class: 'primary', onclick: () => incomeForm() }, 'Add income')),
     h('p', { class: 'muted' }, `Total received: ${rupees(round(entries.reduce((s, i) => s + i.amount, 0)))}`),
     entries.length ? h('ul', { class: 'entries' }, entries.map((i) => h('li', null, h('button', { class: 'entry', onclick: () => incomeForm(i) },
       h('span', null, `${showDay(i.date)} · ${i.from || 'Payment'}`, i.notes && h('span', { class: 'muted' }, ` · ${i.notes}`)), h('span', { class: 'num' }, rupees(i.amount))))))
-      : h('p', { class: 'muted' }, 'No payments from the client yet.'))];
+      : h('p', { class: 'empty' }, 'No client payments yet. Add each one as it arrives, and the profit on Overview updates.'))];
 }
 
 function incomeForm(entry) {
@@ -455,7 +506,7 @@ function incomeForm(entry) {
   const from = h('input', { value: entry?.from ?? '', placeholder: 'Client name' });
   const notes = h('input', { value: entry?.notes ?? '', placeholder: 'Advance, final payment…' });
   openForm({
-    title: entry ? 'Edit income' : 'Add income',
+    title: entry ? 'Edit income' : 'Add income', saveLabel: 'Save income',
     body: h('div', { class: 'fields' }, field('Amount (₹)', amount), field('Date', date), field('Received from', from), field('Notes', notes)),
     save: async () => {
       await change(entry ? 'PUT' : 'POST', entry ? `income/${entry._id}` : 'income', { requestId, siteId: state.site._id, amount: amount.value, date: date.value, from: from.value, notes: notes.value });
@@ -474,27 +525,27 @@ function viewInventory({ items, movements }) {
   const name = (i) => [i.name, ' ', i.qty < 0 ? h('span', { class: 'tag alert' }, 'Below zero') : i.minQty > 0 && i.qty <= i.minQty && h('span', { class: 'tag alert' }, 'Low')];
   const table = (type, title) => {
     const rows = items.filter((i) => i.type === type);
-    return h('section', { class: 'card' }, h('h2', null, title),
+    return h('section', { class: 'panel' }, h('h2', null, title),
       rows.length ? h('div', { class: 'scroll' }, h('table', null,
         h('thead', null, h('tr', null, h('th', null, 'Item'), h('th', { class: 'num hide-small' }, 'Opening'), h('th', { class: 'num' }, 'In'), h('th', { class: 'num' }, 'Out'), h('th', { class: 'num' }, 'Balance'), h('th', null, h('span', { class: 'hide-small' }, 'Unit')))),
         h('tbody', null, rows.map((i) => h('tr', null, h('td', null, name(i)), h('td', { class: 'num hide-small' }, i.opening), h('td', { class: 'num' }, i.in || '–'), h('td', { class: 'num' }, i.out || '–'),
-          h('td', { class: `num ${i.qty < 0 ? 'bad' : ''}` }, h('strong', null, i.qty), h('span', { class: 'muted small' }, ` ${i.unit}`)),
+          h('td', { class: `num ${i.qty < 0 ? 'bad' : ''}` }, h('span', { class: 'balance' }, i.qty), h('span', { class: 'muted small' }, ` ${i.unit}`)),
           h('td', { class: 'num' }, h('button', { class: 'link', 'aria-label': `Edit ${i.name}`, onclick: () => itemForm(i) }, 'Edit')))))))
-        : h('p', { class: 'muted' }, 'None yet.'));
+        : h('p', { class: 'empty' }, type === 'asset' ? 'No assets yet. Add tools and equipment that come back after use.' : 'No consumables yet. Add materials that get used up, such as cement or welding rods.'));
   };
   const dateInput = h('input', { type: 'date', value: state.date, onchange: (e) => { if (e.target.value) open(state.site._id, e.target.value); } });
   return [
-    h('section', { class: 'card' },
-      h('div', { class: 'row between' }, h('h1', null, 'Inventory'), field('Date', dateInput)),
+    h('section', { class: 'panel' },
+      h('div', { class: 'head' }, h('h1', null, 'Inventory'), field('Date', dateInput)),
       h('div', { class: 'row' },
         h('button', { class: 'primary', onclick: () => pasteForm(items) }, 'Paste list'),
         h('button', { onclick: () => itemForm() }, 'Add item'),
         h('button', { onclick: busy(() => downloadPdf(`report?site=${state.site._id}&date=${state.date}`)) }, 'Download PDF'))),
-    h('section', { class: 'card' }, h('h2', null, `In and out on ${showDay(state.date)}`),
+    h('section', { class: 'panel' }, h('h2', null, `In and out on ${showDay(state.date)}`),
       movements.length ? h('ul', { class: 'entries' }, movements.map((m) => h('li', null, h('button', { class: 'entry', onclick: () => movementForm(m) },
-        h('span', null, h('span', { class: 'tag' }, m.kind === 'opening' ? 'Opening' : m.dir === 'in' ? 'In' : 'Out'), ` ${m.itemName}`, (m.person || m.note) && h('span', { class: 'muted small' }, ` · ${[m.person, m.note].filter(Boolean).join(' · ')}`)),
+        h('span', null, h('span', { class: 'tag' }, m.kind === 'opening' ? 'Opening' : m.dir === 'in' ? 'In' : 'Out'), ` ${m.itemName}`, m.kind !== 'opening' && (m.person || m.note) && h('span', { class: 'muted small' }, ` · ${[m.person, m.note].filter(Boolean).join(' · ')}`)),
         h('span', { class: 'num' }, `${m.dir === 'in' ? '+' : '−'}${m.qty} ${m.unit ?? ''}`)))))
-        : h('p', { class: 'muted' }, 'Nothing recorded for this day.')),
+        : h('p', { class: 'empty' }, 'Nothing recorded for this day. Use “Paste list” to add what came in and went out.')),
     table('consumable', 'Consumables'), table('asset', 'Assets'),
   ];
 }
@@ -522,7 +573,7 @@ function billsPdfForm() {
   const from = h('input', { type: 'date' });
   const to = h('input', { type: 'date' });
   openForm({
-    title: 'Download bills as PDF', saveLabel: 'Download PDF',
+    title: 'Download bills as PDF', saveLabel: 'Download PDF', keepsNothing: true,
     body: [h('p', null, 'One PDF with a summary, then each bill with its items, who paid and its photo.'),
       h('div', { class: 'fields' }, field('From', from), field('To', to)),
       h('p', { class: 'muted small' }, 'Leave both dates empty to get every bill.')],
@@ -537,7 +588,7 @@ function pasteForm(items) {
   const list = h('textarea', { rows: 9, placeholder: 'OUT\nWelding rod - 2\nGloves - 5\n\nIN\nCement - 10 bags' });
   const dir = select({}, [['out', 'Out (used or issued)'], ['in', 'In (received)']], 'out');
   const person = h('input', { placeholder: 'Optional' });
-  const preview = h('div', { class: 'card', hidden: true });
+  const preview = h('div', { class: 'group', hidden: true });
   let rows = [];
 
   const refresh = () => {
@@ -622,7 +673,7 @@ function itemForm(item) {
   const opening = h('input', { type: 'number', min: '0', step: 'any', inputmode: 'decimal', placeholder: '0' });
   const counted = h('input', { type: 'number', min: '0', step: 'any', inputmode: 'decimal', placeholder: String(item?.qty ?? '') });
   openForm({
-    title: item ? 'Edit item' : 'Add item',
+    title: item ? 'Edit item' : 'Add item', saveLabel: 'Save item',
     body: [h('div', { class: 'fields' }, field('Name', name), field('Type', type), field('Unit', unit), field('Warn when at or below', minQty),
       item ? field(`Correct the count on ${showDay(state.date)}`, counted) : field(`Quantity you have on ${showDay(state.date)}`, opening)),
     item && h('p', { class: 'muted small' }, `The balance is ${item.qty} ${item.unit}. Fill in the count only if the real number is different.`)],
@@ -678,11 +729,11 @@ function viewSites() {
   const current = h('input', { type: 'password', autocomplete: 'current-password', required: true });
   const next = h('input', { type: 'password', autocomplete: 'new-password', minlength: 10, required: true });
   return [
-    h('section', { class: 'card' },
-      h('div', { class: 'row between' }, h('h1', null, 'Sites'), h('button', { class: 'primary', onclick: () => siteForm() }, 'Add site')),
+    h('section', { class: 'panel' },
+      h('div', { class: 'head' }, h('h1', null, 'Sites'), h('button', { class: 'primary', onclick: () => siteForm() }, 'Add site')),
       h('ul', { class: 'entries' }, state.sites.map((s) => h('li', null, h('button', { class: 'entry', onclick: () => siteForm(s) },
         h('strong', null, s.name), h('span', { class: 'muted small' }, s.kind === 'own' ? 'Bills, income and inventory' : 'Inventory only')))))),
-    h('section', { class: 'card' }, h('h2', null, 'Change password'), h('form', { class: 'fields', onsubmit: busy(async (e) => {
+    h('section', { class: 'panel' }, h('h2', null, 'Change password'), h('form', { class: 'fields', onsubmit: busy(async (e) => {
       const form = e.target;
       await api('POST', 'password', { current: current.value, next: next.value });
       form.reset();
@@ -695,7 +746,7 @@ function siteForm(site) {
   const name = h('input', { required: true, value: site?.name ?? '' });
   const kind = select({}, [['tracked', 'Inventory only'], ['own', 'Our work: bills, income and inventory']], site?.kind ?? 'tracked');
   openForm({
-    title: site ? 'Edit site' : 'Add site',
+    title: site ? 'Edit site' : 'Add site', saveLabel: 'Save site',
     body: h('div', { class: 'fields' }, field('Site name', name), field('What to track', kind)),
     save: async () => {
       await change(site ? 'PUT' : 'POST', site ? `sites/${site._id}` : 'sites', { name: name.value, kind: kind.value });
@@ -710,5 +761,5 @@ function siteForm(site) {
 // ---- Start ----
 
 navigator.serviceWorker?.register('/sw.js').catch(() => {}); // only makes later visits open faster
-app.replaceChildren(h('div', { class: 'login' }, h('p', { class: 'muted', role: 'status' }, 'Opening Deep Enterprises…')));
+app.replaceChildren(h('main', { class: 'gate' }, h('p', { class: 'opening', role: 'status' }, 'Opening Deep Enterprises…')));
 await loadAndRender();
