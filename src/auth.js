@@ -69,14 +69,17 @@ export async function login(db, req, res, body) {
     expiresAt: new Date(Date.now() + SESSION_DAYS * 86400000),
   });
   setCookie(req, res, token, SESSION_DAYS * 86400);
-  return { username: user.username, name: user.name };
+  return user;
 }
 
 export async function currentUser(db, req) {
   const token = readToken(req);
   if (!token) return null;
-  const session = await db.collection('sessions').findOne({ _id: sha256(token), expiresAt: { $gt: new Date() } });
-  return session ? db.collection('users').findOne({ _id: session.userId }) : null;
+  const [found] = await db.collection('sessions').aggregate([
+    { $match: { _id: sha256(token), expiresAt: { $gt: new Date() } } },
+    { $lookup: { from: 'users', localField: 'userId', foreignField: '_id', as: 'user' } },
+  ]).toArray();
+  return found?.user[0] ?? null;
 }
 
 export async function logout(db, req, res) {

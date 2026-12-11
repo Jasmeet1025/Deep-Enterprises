@@ -33,7 +33,9 @@ async function ok(method, path, body) {
   return res.data;
 }
 
-const stock = async (date = DATE) => Object.fromEntries((await ok('GET', `stock?site=${site._id}&date=${date}`)).items.map((i) => [i.name, i.qty]));
+const data = (date = DATE) => ok('GET', `data?site=${site._id}&date=${date}`);
+const summary = async () => (await data()).summary;
+const stock = async (date = DATE) => Object.fromEntries((await data(date)).items.map((i) => [i.name, i.qty]));
 const bill = (over = {}) => ({
   siteId: site._id, date: DATE, vendor: 'Shop', category: 'Material',
   items: [{ name: 'Welding Rod', unit: 'Nos', qty: 4, rate: 25, stock: 'consumable' }, { name: 'Petrol', qty: 1, rate: 100, stock: '' }],
@@ -64,8 +66,7 @@ after(async () => {
 
 test('everything except login needs a login', async () => {
   for (const [method, path] of [
-    ['GET', 'me'], ['GET', 'sites'], ['GET', `bills?site=${site._id}`], ['GET', `summary?site=${site._id}`],
-    ['GET', `stock?site=${site._id}&date=${DATE}`], ['GET', `report?site=${site._id}&date=${DATE}`],
+    ['GET', `data?site=${site._id}&date=${DATE}`], ['POST', `bills?fresh=1&site=${site._id}&date=${DATE}`], ['GET', `report?site=${site._id}&date=${DATE}`],
     ['GET', `photos/${site._id}`], ['DELETE', `sites/${site._id}`], ['POST', 'bills'], ['POST', 'movements'],
     ['POST', 'repayments'], ['POST', 'match'], ['POST', 'password'],
   ]) {
@@ -93,24 +94,24 @@ test('rejects payments above the total and invalid input', async () => {
   assert.equal((await call('POST', 'bills', bill({ payments: [{ person: 'Asha', amount: 201 }] }))).status, 400);
   assert.equal((await call('POST', 'bills', bill({ items: [] }))).status, 400);
   assert.equal((await call('POST', 'bills', bill({ date: '2026-02-31' }))).status, 400);
-  assert.equal((await call('GET', 'bills?site[$ne]=1')).status, 400);
+  assert.equal((await call('GET', 'data?date[$ne]=1')).status, 400);
 });
 
 test('paybacks reduce what is owed but not profit', async () => {
   const saved = await ok('POST', 'bills', bill());
   await ok('POST', 'income', { siteId: site._id, date: DATE, from: 'Client', amount: 1000 });
-  const before = await ok('GET', `summary?site=${site._id}`);
+  const before = await summary();
   assert.deepEqual(before.people, [{ name: 'Asha', paid: 150, repaid: 0, owed: 150 }]);
   assert.equal(before.profit, 800);
   assert.equal(before.incomplete[0].missing, 50);
 
   const payback = await ok('POST', 'repayments', { siteId: site._id, date: DATE, person: ' asha ', amount: 100 });
-  const then = await ok('GET', `summary?site=${site._id}`);
+  const then = await summary();
   assert.deepEqual(then.people, [{ name: 'Asha', paid: 150, repaid: 100, owed: 50 }]);
   assert.deepEqual([then.spent, then.profit, then.cash], [200, 800, 900]);
 
   await ok('PUT', `repayments/${payback._id}`, { siteId: site._id, date: DATE, person: 'Asha', amount: 150 });
-  assert.equal((await ok('GET', `summary?site=${site._id}`)).people[0].owed, 0);
+  assert.equal((await summary()).people[0].owed, 0);
   await ok('DELETE', `repayments/${payback._id}`);
   await ok('DELETE', `bills/${saved._id}`);
 });
@@ -127,7 +128,7 @@ test('a pasted list updates stock once, remembers wording, and corrects later ba
   assert.equal((await stock('2026-12-02'))['Cement bag'], 17);
   assert.equal((await ok('POST', 'match', { siteId: site._id, text: 'Cement bg grey - 3', dir: 'out' }))[0].itemId, cement._id);
 
-  const { movements } = await ok('GET', `stock?site=${site._id}&date=2026-12-02`);
+  const { movements } = await data('2026-12-02');
   await ok('PUT', `movements/${movements[0]._id}`, { date: '2026-12-02', dir: 'out', qty: 5 });
   assert.equal((await stock('2026-12-05'))['Cement bag'], 15);
 
@@ -150,6 +151,26 @@ test('photos need a login and the report is a PDF', async () => {
   assert.equal((await call('GET', `photos/${saved.photoId}`)).status, 404);
 });
 
+test('a save returns the same data as a fresh load, and a repeated save adds nothing', async () => {
+  const view = `fresh=1&site=${site._id}&date=${DATE}`;
+  const body = bill({ requestId: 'press-1' });
+  const first = await ok('POST', `bills?${view}`, body);
+  assert.deepEqual(first.data, await data());
+  assert.equal(first.data.bills.length, 1);
+  const second = await ok('POST', `bills?${view}`, body);
+  assert.equal(second.result._id, first.result._id);
+  assert.equal(second.data.bills.length, 1);
+  const together = await Promise.all([1, 2, 3].map(() => call('POST', 'income', { siteId: site._id, date: DATE, amount: 7, requestId: 'press-2' })));
+  assert.ok(together.every((r) => [200, 409].includes(r.status)));
+  const entries = (await data()).income.filter((i) => i.amount === 7);
+  assert.equal(entries.length, 1);
+  await ok('DELETE', `income/${entries[0]._id}`);
+  const after = await ok('DELETE', `bills/${first.result._id}?${view}`);
+  assert.equal(after.data.bills.length, 0);
+  assert.equal((await call('POST', `login?${view}`, { username: 'tester', password: 'wrong' })).status, 401);
+  assert.equal((await ok('POST', `login?${view}`, { username: 'tester', password: PASSWORD })).data.user.username, 'tester');
+});
+
 test('works with the request format Vercel uses', async () => {
   // Vercel parses the body first, and vercel.json passes the path as ?__path=
   const vercel = createServer(async (req, res) => {
@@ -167,7 +188,7 @@ test('works with the request format Vercel uses', async () => {
   base = `http://127.0.0.1:${vercel.address().port}`;
   try {
     const entry = await ok('POST', 'income', { siteId: site._id, date: DATE, from: 'Client', amount: 5 });
-    assert.ok((await ok('GET', `income?site=${site._id}`)).some((i) => i._id === entry._id));
+    assert.ok((await data()).income.some((i) => i._id === entry._id));
     await ok('DELETE', `income/${entry._id}`);
   } finally {
     base = local;

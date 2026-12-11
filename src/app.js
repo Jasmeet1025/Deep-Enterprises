@@ -8,9 +8,13 @@ import { itemKey, matchList } from './stock.js';
 const TYPES = ['consumable', 'asset'];
 const PHOTO_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 
-let indexesReady;
+// Run by "npm run db:setup", not on every request, because it is slow.
 export function ensureIndexes(db) {
-  indexesReady ??= Promise.all([
+  const onePerRequest = { unique: true, partialFilterExpression: { requestId: { $type: 'string' } } };
+  return Promise.all([
+    db.collection('bills').createIndex({ requestId: 1 }, onePerRequest),
+    db.collection('income').createIndex({ requestId: 1 }, onePerRequest),
+    db.collection('repayments').createIndex({ requestId: 1 }, onePerRequest),
     db.collection('users').createIndex({ username: 1 }, { unique: true }),
     db.collection('sessions').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('loginFailures').createIndex({ at: 1 }, { expireAfterSeconds: 3600 }),
@@ -24,12 +28,16 @@ export function ensureIndexes(db) {
     db.collection('movements').createIndex({ itemId: 1 }),
     db.collection('movements').createIndex({ billId: 1 }),
     db.collection('movements').createIndex({ batchId: 1 }),
-  ]).catch((err) => {
-    indexesReady = undefined;
-    throw err;
-  });
-  return indexesReady;
+  ]);
 }
+
+// A form sends the same requestId each time Save is pressed. If the first reply was
+// lost on a weak connection, the second press finds the saved entry instead of adding another.
+const requestIdOf = (b) => text(b.requestId, 'Request', { max: 64 }) || null;
+const alreadySaved = (db, collection, b) => {
+  const requestId = requestIdOf(b);
+  return requestId ? db.collection(collection).findOne({ requestId }) : null;
+};
 
 const inTransaction = (db, work) => db.client.withSession((session) => session.withTransaction(() => work(session)));
 
@@ -132,6 +140,7 @@ export async function saveBill(db, body, user, existing) {
       await db.collection('bills').updateOne({ _id: bill._id }, { $set: bill }, { session });
     } else {
       bill.createdAt = new Date();
+      bill.requestId = requestIdOf(body);
       await db.collection('bills').insertOne(bill, { session });
     }
     await syncBillStock(db, session, bill);
@@ -307,12 +316,10 @@ async function editableMovement(db, value) {
 
 // ---- Totals ----
 
-async function summary(db, siteId) {
-  const [bills, income, repayments] = await Promise.all([
-    db.collection('bills').find({ siteId }).sort({ date: 1 }).toArray(),
-    db.collection('income').find({ siteId }).toArray(),
-    db.collection('repayments').find({ siteId }).sort({ date: -1, _id: -1 }).toArray(),
-  ]);
+const entriesFor = (db, collection, siteId) => db.collection(collection).find({ siteId }).sort({ date: -1, _id: -1 }).toArray();
+
+// Expects entries newest first.
+function summarise(bills, income, repayments) {
   const people = new Map();
   const personFor = (name) => {
     const key = personKey(name);
@@ -322,7 +329,7 @@ async function summary(db, siteId) {
   const categories = {};
   const incomplete = [];
   let spent = 0;
-  for (const bill of bills) {
+  for (const bill of bills.toReversed()) {
     spent += bill.total;
     categories[bill.category] = (categories[bill.category] ?? 0) + bill.total;
     let paid = 0;
@@ -352,22 +359,39 @@ async function summary(db, siteId) {
   };
 }
 
+// Everything the screens need, in one reply, so moving between them needs no more requests.
+async function snapshot(db, user, siteValue, dateValue) {
+  const date = day(dateValue);
+  const sites = await db.collection('sites').find().sort({ kind: 1, name: 1 }).toArray();
+  const site = sites.find((s) => String(s._id) === siteValue) ?? sites[0] ?? null;
+  const data = { user: { username: user.username, name: user.name }, sites, siteId: site?._id ?? null, date };
+  if (!site) return data;
+  const [bills, income, repayments, items, movements] = await Promise.all([
+    entriesFor(db, 'bills', site._id), entriesFor(db, 'income', site._id), entriesFor(db, 'repayments', site._id),
+    stockOn(db, site._id, date), movementsOn(db, site._id, date),
+  ]);
+  return { ...data, bills, income, items, movements, summary: summarise(bills, income, repayments) };
+}
+
 // ---- Routing ----
 
-async function route(db, req, res, method, parts, query) {
+async function route(db, req, res, method, parts, query, context) {
   const [resource, key] = parts;
   const is = (m, r, hasKey = false) => method === m && resource === r && Boolean(key) === hasKey && parts.length <= 2;
 
-  if (is('POST', 'login')) return login(db, req, res, await readJson(req));
+  if (is('POST', 'login')) {
+    context.user = await login(db, req, res, await readJson(req));
+    return { ok: true };
+  }
   if (is('POST', 'logout')) { await logout(db, req, res); return { ok: true }; }
 
   const user = await currentUser(db, req);
   if (!user) throw new HttpError(401, 'Please sign in');
+  context.user = user;
 
-  if (is('GET', 'me')) return { username: user.username, name: user.name };
+  if (is('GET', 'data')) return snapshot(db, user, query.get('site'), query.get('date'));
   if (is('POST', 'password')) { await changePassword(db, req, user, await readJson(req)); return { ok: true }; }
 
-  if (is('GET', 'sites')) return db.collection('sites').find().sort({ kind: 1, name: 1 }).toArray();
   if (is('POST', 'sites')) {
     const site = { ...readSite(await readJson(req)), createdAt: new Date() };
     await db.collection('sites').insertOne(site);
@@ -380,10 +404,10 @@ async function route(db, req, res, method, parts, query) {
   }
   if (is('DELETE', 'sites', true)) { await deleteSite(db, (await siteFrom(db, key))._id); return { ok: true }; }
 
-  if (is('GET', 'bills')) {
-    return db.collection('bills').find({ siteId: id(query.get('site'), 'Site') }).sort({ date: -1, _id: -1 }).toArray();
+  if (is('POST', 'bills')) {
+    const b = await readJson(req);
+    return (await alreadySaved(db, 'bills', b)) ?? saveBill(db, b, user);
   }
-  if (is('POST', 'bills')) return saveBill(db, await readJson(req), user);
   if (is('PUT', 'bills', true)) {
     return saveBill(db, await readJson(req), user, await mustFind(db, 'bills', id(key), 'Bill'));
   }
@@ -397,11 +421,11 @@ async function route(db, req, res, method, parts, query) {
     return undefined;
   }
 
-  if (is('GET', 'income')) {
-    return db.collection('income').find({ siteId: id(query.get('site'), 'Site') }).sort({ date: -1, _id: -1 }).toArray();
-  }
   if (is('POST', 'income')) {
-    const entry = { ...(await readIncome(db, await readJson(req))), createdAt: new Date(), createdBy: user.username };
+    const b = await readJson(req);
+    const before = await alreadySaved(db, 'income', b);
+    if (before) return before;
+    const entry = { ...(await readIncome(db, b)), requestId: requestIdOf(b), createdAt: new Date(), createdBy: user.username };
     await db.collection('income').insertOne(entry);
     return entry;
   }
@@ -413,7 +437,10 @@ async function route(db, req, res, method, parts, query) {
   if (is('DELETE', 'income', true)) { await db.collection('income').deleteOne({ _id: id(key) }); return { ok: true }; }
 
   if (is('POST', 'repayments')) {
-    const entry = { ...(await readRepayment(db, await readJson(req))), createdAt: new Date(), createdBy: user.username };
+    const b = await readJson(req);
+    const before = await alreadySaved(db, 'repayments', b);
+    if (before) return before;
+    const entry = { ...(await readRepayment(db, b)), requestId: requestIdOf(b), createdAt: new Date(), createdBy: user.username };
     await db.collection('repayments').insertOne(entry);
     return entry;
   }
@@ -424,14 +451,6 @@ async function route(db, req, res, method, parts, query) {
   }
   if (is('DELETE', 'repayments', true)) { await db.collection('repayments').deleteOne({ _id: id(key) }); return { ok: true }; }
 
-  if (is('GET', 'summary')) return summary(db, id(query.get('site'), 'Site'));
-
-  if (is('GET', 'stock')) {
-    const siteId = id(query.get('site'), 'Site');
-    const date = day(query.get('date'));
-    const [items, movements] = await Promise.all([stockOn(db, siteId, date), movementsOn(db, siteId, date)]);
-    return { items, movements };
-  }
   if (is('POST', 'items')) return createItem(db, await readJson(req));
   if (is('PUT', 'items', true)) {
     const item = await mustFind(db, 'items', id(key), 'Item');
@@ -492,11 +511,20 @@ export async function handle(req, res) {
     // On Vercel the rewrite in vercel.json passes the path as a query value.
     const path = url.searchParams.get('__path') ?? url.pathname.replace(/^\/api\/?/, '');
     const db = await getDb();
-    await ensureIndexes(db);
-    const result = await route(db, req, res, req.method, path.split('/').filter(Boolean), url.searchParams);
-    if (result !== undefined) sendJson(res, 200, result);
+    const context = {};
+    const query = url.searchParams;
+    const result = await route(db, req, res, req.method, path.split('/').filter(Boolean), query, context);
+    if (result === undefined) return;
+    if (query.get('fresh') !== '1') return sendJson(res, 200, result);
+    // The change is already saved, so a failure here must not look like a failed save.
+    const data = await snapshot(db, context.user, query.get('site'), query.get('date')).catch((err) => {
+      console.error(err);
+      return null;
+    });
+    sendJson(res, 200, { result, data });
   } catch (err) {
     if (err instanceof HttpError) return sendJson(res, err.status, { error: err.message });
+    if (err?.code === 11000 && err.keyPattern?.requestId) return sendJson(res, 409, { error: 'This was already saved. Close the form to see it.' });
     if (err?.code === 11000) return sendJson(res, 400, { error: 'Something with that name already exists' });
     console.error(err);
     sendJson(res, 500, { error: 'Something went wrong. Please try again.' });

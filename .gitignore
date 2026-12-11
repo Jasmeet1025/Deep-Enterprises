@@ -6,3 +6,10 @@ node_modules/
 !.env.example
 
 *.log
+
+# Design tool files and stray screenshots: keep off the public repo
+.claude/
+.impeccable/
+PRODUCT.md
+DESIGN.md
+/*.png

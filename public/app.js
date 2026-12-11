@@ -1,6 +1,6 @@
 const app = document.getElementById('app');
 const toastBox = document.getElementById('toast');
-const state = { user: null, sites: [], site: null, date: today(), people: [] };
+const state = { user: null, sites: [], site: null, date: today(), people: [], data: null, search: '' };
 
 const CATEGORIES = ['Material', 'Tools', 'Labour', 'Food & stay', 'Fuel', 'Transport', 'Rent', 'Other'];
 const STOCK = [['', 'Not in inventory'], ['consumable', 'Consumable'], ['asset', 'Asset']];
@@ -44,25 +44,117 @@ function toast(message) {
   toastTimer = setTimeout(() => toastBox.classList.remove('show'), 4500);
 }
 
-async function api(method, path, body) {
+async function api(method, path, body, retries = method === 'GET' ? 1 : 0) {
   let res;
   try {
     res = await fetch(`/api/${path}`, {
       method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body),
     });
   } catch {
+    if (retries) return api(method, path, body, retries - 1);
     throw new Error('No connection. Check your internet and try again.');
   }
   const data = /json/.test(res.headers.get('content-type') ?? '') ? await res.json() : null;
   if (res.ok) return data;
-  if (res.status === 401 && path !== 'login') {
-    document.querySelectorAll('dialog').forEach((d) => d.close());
-    state.user = null;
-    showLogin();
+  if (res.status === 401 && !path.startsWith('login')) {
+    signedOut();
   }
   const err = new Error(data?.error ?? (res.status === 413 ? 'That photo is too large' : 'Something went wrong. Please try again.'));
   err.status = res.status;
   throw err;
+}
+
+// ---- Data ----
+
+// Holds what the server sent for each site and date, so switching screens is instant.
+// It lives in memory only and is cleared on sign-out.
+const cache = new Map();
+const cacheKey = (siteId, date) => `${siteId}|${date}`;
+let dataVersion = 0;
+let loadedAt = 0;
+let lastToday = today();
+
+const where = () => `site=${state.site?._id ?? localStorage.getItem('site') ?? ''}&date=${state.date}`;
+
+function useData(data) {
+  cache.set(cacheKey(data.siteId, data.date), data);
+  Object.assign(state, {
+    data, user: data.user, sites: data.sites, date: data.date,
+    site: data.sites.find((s) => s._id === data.siteId) ?? null,
+    people: data.summary?.people.map((p) => p.name) ?? [],
+  });
+}
+
+async function load() {
+  const version = ++dataVersion;
+  const data = await api('GET', `data?${where()}`);
+  if (version !== dataVersion) return false; // something newer was saved or opened meanwhile
+  useData(data);
+  loadedAt = Date.now();
+  return true;
+}
+
+// Saves a change. The reply carries up-to-date data, so no second request is needed.
+async function change(method, path, body) {
+  const { result, data } = await api(method, `${path}${path.includes('?') ? '&' : '?'}fresh=1&${where()}`, body);
+  dataVersion++;
+  cache.clear();
+  if (data) useData(data);
+  else await load();
+  return result;
+}
+
+// Shows another site or date: at once if already loaded, otherwise after one request.
+async function open(siteId, date) {
+  state.site = state.sites.find((s) => s._id === siteId) ?? state.site;
+  state.date = date;
+  if (state.site) localStorage.setItem('site', state.site._id);
+  const known = cache.get(cacheKey(siteId, date));
+  dataVersion++;
+  if (known) useData(known);
+  else state.data = null;
+  render();
+  if (!known) await loadAndRender();
+}
+
+async function loadAndRender() {
+  try {
+    if (await load()) render();
+  } catch (err) {
+    if (err.status !== 401) showLoadError(err);
+  }
+}
+
+// Picks up other people's changes when the app is reopened, without interrupting a form.
+async function refreshQuietly() {
+  // An app left open overnight moves on to the new day, unless another date was chosen.
+  if (!document.hidden && state.data && today() !== lastToday && !document.querySelector('dialog')) {
+    const wasToday = state.date === lastToday;
+    lastToday = today();
+    if (wasToday) return open(state.site?._id, lastToday);
+  }
+  if (document.hidden || !state.user || !state.data || Date.now() - loadedAt < 60000 || document.querySelector('dialog')) return;
+  loadedAt = Date.now();
+  document.body.classList.add('updating');
+  const version = ++dataVersion;
+  try {
+    const data = await api('GET', `data?${where()}`);
+    if (version !== dataVersion || document.querySelector('dialog')) return;
+    cache.clear();
+    useData(data);
+    render();
+  } catch { /* keep showing what is already there */ } finally {
+    document.body.classList.remove('updating');
+  }
+}
+document.addEventListener('visibilitychange', refreshQuietly);
+
+function signedOut() {
+  dataVersion++;
+  cache.clear();
+  Object.assign(state, { user: null, sites: [], site: null, people: [], data: null, search: '' });
+  document.querySelectorAll('dialog').forEach((d) => d.close());
+  showLogin();
 }
 
 // Runs an action with its button disabled, so a double tap cannot repeat it.
@@ -78,11 +170,11 @@ const busy = (action) => async (event) => {
 function openForm({ title, body, save, saveLabel = 'Save', remove }) {
   const dialog = h('dialog', { 'aria-label': title });
   const close = () => dialog.close();
-  dialog.append(h('form', { onsubmit: busy(async () => { if ((await save()) !== false) { await render(); close(); } }) },
+  dialog.append(h('form', { onsubmit: busy(async () => { if ((await save()) !== false) { render(); close(); } }) },
     h('div', { class: 'row between' }, h('h2', null, title), h('button', { type: 'button', onclick: close }, 'Close')),
     body,
     h('div', { class: 'actions' },
-      remove && h('button', { type: 'button', class: 'danger', onclick: busy(async () => { if ((await remove()) !== false) { await render(); close(); } }) }, 'Delete'),
+      remove && h('button', { type: 'button', class: 'danger', onclick: busy(async () => { if ((await remove()) !== false) { render(); close(); } }) }, 'Delete'),
       h('button', { class: 'primary' }, saveLabel))));
   dialog.addEventListener('close', () => dialog.remove());
   document.body.append(dialog);
@@ -100,8 +192,9 @@ function showLogin() {
   app.replaceChildren(h('div', { class: 'login' }, h('form', {
     class: 'card',
     onsubmit: busy(async () => {
-      state.user = await api('POST', 'login', { username: username.value, password: password.value });
-      await start();
+      await change('POST', 'login', { username: username.value, password: password.value });
+      loadedAt = Date.now();
+      render();
     }),
   }, h('h1', null, 'Deep Enterprises'), field('Username', username), field('Password', password), h('button', { class: 'primary' }, 'Sign in'))));
 }
@@ -115,68 +208,39 @@ const VIEWS = {
 };
 const allowedViews = () => Object.keys(VIEWS).filter((v) => v === 'sites' || (state.site && (VIEWS[v][2] !== 'own' || state.site.kind === 'own')));
 
-async function loadSites() {
-  state.sites = await api('GET', 'sites');
-  const wanted = state.site?._id ?? localStorage.getItem('site');
-  state.site = state.sites.find((s) => s._id === wanted) ?? state.sites[0] ?? null;
+function showLoadError(err) {
+  const retry = h('button', { onclick: busy(async () => { await load(); render(); }) }, 'Try again');
+  const box = h('div', { class: 'card' }, h('p', { class: 'bad' }, err.message), h('div', { class: 'row' }, retry));
+  const main = app.querySelector('main');
+  if (main) main.replaceChildren(box);
+  else app.replaceChildren(h('div', { class: 'login' }, box));
 }
 
-async function start() {
-  await loadSites();
-  await render();
-}
-
-let renderCount = 0;
-async function render() {
+// Draws the current screen from data already in memory.
+function render() {
   if (!state.user) return showLogin();
-  const mine = ++renderCount;
   const views = allowedViews();
   const asked = location.hash.slice(2);
   const view = views.includes(asked) ? asked : views[0];
 
-  const main = h('main', null, h('p', { class: 'muted' }, 'Loading…'));
-  const layout = [
+  const scroll = app.dataset.view === view ? scrollY : 0;
+  app.dataset.view = view;
+  app.replaceChildren(
     h('header', { class: 'top' },
       h('div', { class: 'bar' },
         state.sites.length
-          ? select({ 'aria-label': 'Site', onchange: (e) => {
-            state.site = state.sites.find((s) => s._id === e.target.value);
-            localStorage.setItem('site', state.site._id);
-            render();
-          } }, state.sites.map((s) => [s._id, s.name]), state.site?._id)
+          ? select({ 'aria-label': 'Site', onchange: (e) => open(e.target.value, state.date) }, state.sites.map((s) => [s._id, s.name]), state.site?._id)
           : h('strong', null, 'Deep Enterprises'),
-        h('button', { class: 'link', onclick: busy(async () => { await api('POST', 'logout'); state.user = null; showLogin(); }) }, 'Sign out')),
+        h('button', { class: 'link', onclick: busy(async () => { await api('POST', 'logout'); signedOut(); }) }, 'Sign out')),
       h('nav', null, views.map((v) => h('a', { href: `#/${v}`, 'aria-current': v === view && 'page' }, VIEWS[v][0])))),
-    main,
-  ];
-  // Keep the old screen visible while reloading the same view, to avoid a flash.
-  const sameView = app.dataset.view === `${view}:${state.site?._id}`;
-  if (!sameView) app.replaceChildren(...layout);
-  try {
-    const content = await VIEWS[view][1]();
-    if (mine !== renderCount || !state.user) return;
-    main.replaceChildren(...content.filter(Boolean));
-    if (sameView) app.replaceChildren(...layout);
-    app.dataset.view = `${view}:${state.site?._id}`;
-  } catch (err) {
-    if (mine !== renderCount || !state.user) return;
-    main.replaceChildren(h('p', { class: 'bad' }, err.message), h('button', { onclick: render }, 'Try again'));
-    if (sameView) app.replaceChildren(...layout);
-    delete app.dataset.view;
-  }
+    h('main', null, state.data ? VIEWS[view][1](state.data) : h('p', { class: 'muted', role: 'status' }, 'Loading…')));
+  scrollTo(0, scroll);
 }
 addEventListener('hashchange', render);
 
 // ---- Overview ----
 
-async function loadSummary() {
-  const s = await api('GET', `summary?site=${state.site._id}`);
-  state.people = s.people.map((p) => p.name);
-  return s;
-}
-
-async function viewOverview() {
-  const s = await loadSummary();
+function viewOverview({ summary: s, bills }) {
   const owedTotal = round(s.people.reduce((sum, p) => sum + Math.max(p.owed, 0), 0));
   const tile = (label, value, cls) => h('div', null, h('span', { class: 'muted small' }, label), h('strong', { class: cls }, rupees(value)));
   return [
@@ -197,7 +261,7 @@ async function viewOverview() {
 
     s.incomplete.length > 0 && h('section', { class: 'card' }, h('h2', null, 'Bills with no payer recorded'),
       h('p', { class: 'muted small' }, 'These amounts are not in the list above until you say who paid.'),
-      h('ul', { class: 'entries' }, s.incomplete.map((b) => h('li', null, h('button', { class: 'entry', onclick: busy(() => openBillById(b._id)) },
+      h('ul', { class: 'entries' }, s.incomplete.map((b) => h('li', null, h('button', { class: 'entry', onclick: () => billForm(bills.find((x) => x._id === b._id)) },
         h('span', null, `${showDay(b.date)} · ${b.vendor || b.ref || 'No shop name'}`), h('span', { class: 'num bad' }, `${rupees(b.missing)} missing`)))))),
 
     s.repayments.length > 0 && h('section', { class: 'card' }, h('h2', null, 'Paybacks made'),
@@ -210,6 +274,7 @@ async function viewOverview() {
 }
 
 function paybackForm(summary, entry) {
+  const requestId = crypto.randomUUID();
   const owedTo = (name) => {
     const p = summary.people.find((x) => x.name.toLowerCase() === name.trim().replace(/\s+/g, ' ').toLowerCase());
     const before = entry && p && p.name.toLowerCase() === entry.person.toLowerCase() ? entry.amount : 0;
@@ -228,26 +293,20 @@ function paybackForm(summary, entry) {
     save: async () => {
       const owed = owedTo(person.value);
       if (Number(amount.value) > owed && !confirm(`${person.value.trim()} is owed ${rupees(owed)}. Save ${rupees(Number(amount.value))} anyway?`)) return false;
-      await api(entry ? 'PUT' : 'POST', entry ? `repayments/${entry._id}` : 'repayments',
-        { siteId: state.site._id, person: person.value, amount: amount.value, date: date.value, notes: notes.value });
+      await change(entry ? 'PUT' : 'POST', entry ? `repayments/${entry._id}` : 'repayments',
+        { siteId: state.site._id, person: person.value, amount: amount.value, date: date.value, notes: notes.value, requestId });
       toast('Payback saved');
     },
     remove: entry && (async () => {
       if (!confirm('Delete this payback?')) return false;
-      await api('DELETE', `repayments/${entry._id}`);
+      await change('DELETE', `repayments/${entry._id}`);
     }),
   });
 }
 
 // ---- Bills ----
 
-async function openBillById(id) {
-  const bill = (await api('GET', `bills?site=${state.site._id}`)).find((b) => b._id === id);
-  if (bill) billForm(bill);
-}
-
-async function viewBills() {
-  const [bills] = await Promise.all([api('GET', `bills?site=${state.site._id}`), loadSummary()]);
+function viewBills({ bills }) {
   const results = h('ul', { class: 'entries' });
   const count = h('p', { class: 'muted small' });
   const show = (query) => {
@@ -267,10 +326,10 @@ async function viewBills() {
     }));
     if (!found.length) results.append(h('li', { class: 'muted' }, bills.length ? 'No bills match that search.' : 'No bills yet. Use “Add bill” to start.'));
   };
-  show('');
+  show(state.search);
   return [h('section', { class: 'card' },
     h('div', { class: 'row between' }, h('h1', null, 'Bills'), h('button', { class: 'primary', onclick: () => billForm() }, 'Add bill')),
-    h('input', { type: 'search', placeholder: 'Search shop, item, person, date or amount', 'aria-label': 'Search bills', oninput: (e) => show(e.target.value) }),
+    h('input', { type: 'search', placeholder: 'Search shop, item, person, date or amount', 'aria-label': 'Search bills', value: state.search, oninput: (e) => { state.search = e.target.value; show(state.search); } }),
     count, results)];
 }
 
@@ -285,6 +344,7 @@ async function readPhoto(file) {
 }
 
 function billForm(bill) {
+  const requestId = crypto.randomUUID();
   const date = h('input', { type: 'date', required: true, value: bill?.date ?? today() });
   const vendor = h('input', { value: bill?.vendor ?? '', placeholder: 'Shop name' });
   const ref = h('input', { value: bill?.ref ?? '', placeholder: 'Optional' });
@@ -357,18 +417,18 @@ function billForm(bill) {
     ],
     save: async () => {
       const body = {
-        siteId: state.site._id, date: date.value, vendor: vendor.value, ref: ref.value, category: category.value, noBill: noBill.checked, notes: notes.value,
+        requestId, siteId: state.site._id, date: date.value, vendor: vendor.value, ref: ref.value, category: category.value, noBill: noBill.checked, notes: notes.value,
         items: itemRows.map((r) => ({ name: r.name.value, qty: r.qty.value, unit: r.unit.value, rate: r.rate.value, stock: r.stock.value })),
         payments: payRows.map((r) => ({ person: r.person.value, amount: r.amount.value })),
         removePhoto: removePhoto.checked,
       };
       if (photoInput.files[0]) body.photo = await readPhoto(photoInput.files[0]);
-      await api(bill ? 'PUT' : 'POST', bill ? `bills/${bill._id}` : 'bills', body);
+      await change(bill ? 'PUT' : 'POST', bill ? `bills/${bill._id}` : 'bills', body);
       toast('Bill saved');
     },
     remove: bill && (async () => {
       if (!confirm(`Delete this ${rupees(bill.total)} bill? Its photo and the inventory it added will be deleted too.`)) return false;
-      await api('DELETE', `bills/${bill._id}`);
+      await change('DELETE', `bills/${bill._id}`);
       toast('Bill deleted');
     }),
   });
@@ -376,8 +436,7 @@ function billForm(bill) {
 
 // ---- Income ----
 
-async function viewIncome() {
-  const entries = await api('GET', `income?site=${state.site._id}`);
+function viewIncome({ income: entries }) {
   return [h('section', { class: 'card' },
     h('div', { class: 'row between' }, h('h1', null, 'Income'), h('button', { class: 'primary', onclick: () => incomeForm() }, 'Add income')),
     h('p', { class: 'muted' }, `Total received: ${rupees(round(entries.reduce((s, i) => s + i.amount, 0)))}`),
@@ -387,6 +446,7 @@ async function viewIncome() {
 }
 
 function incomeForm(entry) {
+  const requestId = crypto.randomUUID();
   const amount = h('input', { type: 'number', min: '0.01', step: '0.01', inputmode: 'decimal', required: true, value: entry?.amount ?? '' });
   const date = h('input', { type: 'date', required: true, value: entry?.date ?? today() });
   const from = h('input', { value: entry?.from ?? '', placeholder: 'Client name' });
@@ -395,20 +455,19 @@ function incomeForm(entry) {
     title: entry ? 'Edit income' : 'Add income',
     body: h('div', { class: 'fields' }, field('Amount (₹)', amount), field('Date', date), field('Received from', from), field('Notes', notes)),
     save: async () => {
-      await api(entry ? 'PUT' : 'POST', entry ? `income/${entry._id}` : 'income', { siteId: state.site._id, amount: amount.value, date: date.value, from: from.value, notes: notes.value });
+      await change(entry ? 'PUT' : 'POST', entry ? `income/${entry._id}` : 'income', { requestId, siteId: state.site._id, amount: amount.value, date: date.value, from: from.value, notes: notes.value });
       toast('Income saved');
     },
     remove: entry && (async () => {
       if (!confirm('Delete this income entry?')) return false;
-      await api('DELETE', `income/${entry._id}`);
+      await change('DELETE', `income/${entry._id}`);
     }),
   });
 }
 
 // ---- Inventory ----
 
-async function viewInventory() {
-  const { items, movements } = await api('GET', `stock?site=${state.site._id}&date=${state.date}`);
+function viewInventory({ items, movements }) {
   const name = (i) => [i.name, ' ', i.qty < 0 ? h('span', { class: 'tag alert' }, 'Below zero') : i.minQty > 0 && i.qty <= i.minQty && h('span', { class: 'tag alert' }, 'Low')];
   const table = (type, title) => {
     const rows = items.filter((i) => i.type === type);
@@ -420,7 +479,7 @@ async function viewInventory() {
           h('td', { class: 'num' }, h('button', { class: 'link', 'aria-label': `Edit ${i.name}`, onclick: () => itemForm(i) }, 'Edit')))))))
         : h('p', { class: 'muted' }, 'None yet.'));
   };
-  const dateInput = h('input', { type: 'date', value: state.date, onchange: (e) => { if (e.target.value) { state.date = e.target.value; render(); } } });
+  const dateInput = h('input', { type: 'date', value: state.date, onchange: (e) => { if (e.target.value) open(state.site._id, e.target.value); } });
   return [
     h('section', { class: 'card' },
       h('div', { class: 'row between' }, h('h1', null, 'Inventory'), field('Date', dateInput)),
@@ -521,7 +580,7 @@ function pasteForm(items) {
           : { itemId: r.item.value, writtenAs: r.line.name }),
       }));
       if (!lines.length) throw new Error('Every line is set to skip');
-      await api('POST', 'movements', { siteId: state.site._id, date: state.date, batchId, person: person.value, lines });
+      await change('POST', 'movements', { siteId: state.site._id, date: state.date, batchId, person: person.value, lines });
       toast(`${lines.length} ${lines.length === 1 ? 'entry' : 'entries'} saved`);
       return true;
     },
@@ -530,6 +589,7 @@ function pasteForm(items) {
 }
 
 function itemForm(item) {
+  const batchId = crypto.randomUUID();
   const name = h('input', { required: true, value: item?.name ?? '' });
   const type = select({}, STOCK.slice(1), item?.type ?? 'consumable');
   const unit = h('input', { value: item?.unit ?? 'Nos' });
@@ -543,23 +603,23 @@ function itemForm(item) {
     item && h('p', { class: 'muted small' }, `The balance is ${item.qty} ${item.unit}. Fill in the count only if the real number is different.`)],
     save: async () => {
       const fields = { siteId: state.site._id, name: name.value, type: type.value, unit: unit.value, minQty: minQty.value };
-      if (!item) await api('POST', 'items', { ...fields, opening: opening.value, date: state.date });
+      if (!item) await change('POST', 'items', { ...fields, opening: opening.value, date: state.date });
       else {
-        await api('PUT', `items/${item._id}`, fields);
-        const change = counted.value === '' ? 0 : round(Number(counted.value) - item.qty, 3);
-        if (change) {
-          await api('POST', 'movements', { siteId: state.site._id, date: state.date, batchId: crypto.randomUUID(), note: 'Count corrected',
-            lines: [{ itemId: item._id, dir: change > 0 ? 'in' : 'out', qty: Math.abs(change) }] });
+        await change('PUT', `items/${item._id}`, fields);
+        const difference = counted.value === '' ? 0 : round(Number(counted.value) - item.qty, 3);
+        if (difference) {
+          await change('POST', 'movements', { siteId: state.site._id, date: state.date, batchId, note: 'Count corrected',
+            lines: [{ itemId: item._id, dir: difference > 0 ? 'in' : 'out', qty: Math.abs(difference) }] });
         }
       }
       toast('Item saved');
     },
     remove: item && (async () => {
       if (!confirm(`Delete "${item.name}"?`)) return false;
-      try { await api('DELETE', `items/${item._id}`); } catch (err) {
+      try { await change('DELETE', `items/${item._id}`); } catch (err) {
         if (err.status !== 409) throw err;
         if (!confirm(`${err.message} Delete anyway?`)) return false;
-        await api('DELETE', `items/${item._id}?force=1`);
+        await change('DELETE', `items/${item._id}?force=1`);
       }
       toast('Item deleted');
     }),
@@ -577,19 +637,19 @@ function movementForm(m) {
     title: m.itemName,
     body: h('div', { class: 'fields' }, field('Date', date), field('In or out', dir), field('Qty', qty), field('Person', person), field('Note', note)),
     save: async () => {
-      await api('PUT', `movements/${m._id}`, { date: date.value, dir: dir.value, qty: qty.value, person: person.value, note: note.value });
+      await change('PUT', `movements/${m._id}`, { date: date.value, dir: dir.value, qty: qty.value, person: person.value, note: note.value });
       toast('Entry saved');
     },
     remove: async () => {
       if (!confirm('Delete this entry?')) return false;
-      await api('DELETE', `movements/${m._id}`);
+      await change('DELETE', `movements/${m._id}`);
     },
   });
 }
 
 // ---- Sites and password ----
 
-async function viewSites() {
+function viewSites() {
   const current = h('input', { type: 'password', autocomplete: 'current-password', required: true });
   const next = h('input', { type: 'password', autocomplete: 'new-password', minlength: 10, required: true });
   return [
@@ -613,22 +673,17 @@ function siteForm(site) {
     title: site ? 'Edit site' : 'Add site',
     body: h('div', { class: 'fields' }, field('Site name', name), field('What to track', kind)),
     save: async () => {
-      await api(site ? 'PUT' : 'POST', site ? `sites/${site._id}` : 'sites', { name: name.value, kind: kind.value });
-      await loadSites();
+      await change(site ? 'PUT' : 'POST', site ? `sites/${site._id}` : 'sites', { name: name.value, kind: kind.value });
     },
     remove: site && (async () => {
       if (!confirm(`Delete ${site.name}?`)) return false;
-      await api('DELETE', `sites/${site._id}`);
-      await loadSites();
+      await change('DELETE', `sites/${site._id}`);
     }),
   });
 }
 
 // ---- Start ----
 
-try {
-  state.user = await api('GET', 'me');
-  await start();
-} catch (err) {
-  if (err.status !== 401) app.replaceChildren(h('div', { class: 'login' }, h('div', { class: 'card' }, h('p', null, err.message), h('button', { onclick: () => location.reload() }, 'Try again'))));
-}
+navigator.serviceWorker?.register('/sw.js').catch(() => {}); // only makes later visits open faster
+app.replaceChildren(h('div', { class: 'login' }, h('p', { class: 'muted', role: 'status' }, 'Opening Deep Enterprises…')));
+await loadAndRender();
