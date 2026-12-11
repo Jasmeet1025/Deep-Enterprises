@@ -1,0 +1,8 @@
+node_modules/
+
+# Secrets: never commit real credentials
+.env
+.env.*
+!.env.example
+
+*.log
