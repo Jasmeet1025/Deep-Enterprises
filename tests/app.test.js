@@ -4,6 +4,8 @@ process.env.MONGODB_DB = 'deep_enterprises_test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { after, before, test } from 'node:test';
+import { randomBytes } from 'node:crypto';
+import { crc32, deflateSync } from 'node:zlib';
 
 const { ensureIndexes, handle } = await import('../src/app.js');
 const { hashPassword } = await import('../src/auth.js');
@@ -67,7 +69,7 @@ after(async () => {
 test('everything except login needs a login', async () => {
   for (const [method, path] of [
     ['GET', `data?site=${site._id}&date=${DATE}`], ['POST', `bills?fresh=1&site=${site._id}&date=${DATE}`], ['GET', `report?site=${site._id}&date=${DATE}`],
-    ['GET', `photos/${site._id}`], ['DELETE', `sites/${site._id}`], ['POST', 'bills'], ['POST', 'movements'],
+    ['GET', `bills-report?site=${site._id}`], ['GET', `bills-report?bill=${site._id}`], ['GET', `photos/${site._id}`], ['DELETE', `sites/${site._id}`], ['POST', 'bills'], ['POST', 'movements'],
     ['POST', 'repayments'], ['POST', 'match'], ['POST', 'password'],
   ]) {
     assert.equal((await call(method, path, method === 'POST' ? {} : undefined, { auth: false })).status, 401, `${method} ${path}`);
@@ -149,6 +151,48 @@ test('photos need a login and the report is a PDF', async () => {
   assert.equal(pdf.data.subarray(0, 5).toString(), '%PDF-');
   await ok('DELETE', `bills/${saved._id}`);
   assert.equal((await call('GET', `photos/${saved.photoId}`)).status, 404);
+});
+
+// A picture of random dots, which cannot be compressed, to make a realistically large file.
+function noisePng(size) {
+  const chunk = (type, body) => {
+    const head = Buffer.concat([Buffer.from(type), body]);
+    const out = Buffer.alloc(head.length + 8);
+    out.writeUInt32BE(body.length, 0);
+    head.copy(out, 4);
+    out.writeUInt32BE(crc32(head), head.length + 4);
+    return out;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(size, 0);
+  header.writeUInt32BE(size, 4);
+  header.set([8, 2, 0, 0, 0], 8);
+  const rows = Buffer.concat(Array.from({ length: size }, () => Buffer.concat([Buffer.from([0]), randomBytes(size * 3)])));
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header), chunk('IDAT', deflateSync(rows)), chunk('IEND', Buffer.alloc(0))]);
+}
+
+test('bills PDF: all, by date and single, with large and damaged photos', async () => {
+  const pages = (pdf) => pdf.data.toString('latin1').match(/\/Type \/Page\b/g).length;
+  const photo = { type: 'image/png', data: noisePng(850).toString('base64') };
+  const ids = [];
+  for (const over of [
+    { photo, vendor: 'सीमेंट शॉप' }, { photo, date: '2026-12-03' }, { photo, date: '2026-12-04' },
+    { photo: { type: 'image/jpeg', data: Buffer.from('not a picture').toString('base64') }, date: '2026-12-05' },
+  ]) ids.push((await ok('POST', 'bills', bill(over)))._id);
+
+  const all = await call('GET', `bills-report?site=${site._id}`);
+  assert.equal(all.status, 200);
+  assert.equal(all.headers.get('content-disposition'), 'attachment; filename="Bills-Test-Site.pdf"');
+  assert.ok(all.data.length > 4.5 * 1024 * 1024, `only ${all.data.length} bytes`);
+  assert.ok(all.data.subarray(-10).toString().includes('%%EOF'));
+  assert.equal(pages(all), 5);
+
+  assert.equal(pages(await call('GET', `bills-report?site=${site._id}&from=2026-12-03&to=2026-12-04`)), 3);
+  assert.equal(pages(await call('GET', `bills-report?bill=${ids[0]}`)), 1);
+  assert.equal((await call('GET', `bills-report?site=${site._id}&from=2027-01-01`)).status, 400);
+  assert.equal((await call('GET', `bills-report?site=${site._id}&from=2026-12-04&to=2026-12-01`)).status, 400);
+  assert.equal((await call('GET', `bills-report?bill=${site._id}`)).status, 404);
+  for (const _id of ids) await ok('DELETE', `bills/${_id}`);
 });
 
 test('a save returns the same data as a fresh load, and a repeated save adds nothing', async () => {

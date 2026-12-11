@@ -328,7 +328,9 @@ function viewBills({ bills }) {
   };
   show(state.search);
   return [h('section', { class: 'card' },
-    h('div', { class: 'row between' }, h('h1', null, 'Bills'), h('button', { class: 'primary', onclick: () => billForm() }, 'Add bill')),
+    h('div', { class: 'row between' }, h('h1', null, 'Bills'), h('div', { class: 'row' },
+      bills.length > 0 && h('button', { onclick: billsPdfForm }, 'Download PDF'),
+      h('button', { class: 'primary', onclick: () => billForm() }, 'Add bill'))),
     h('input', { type: 'search', placeholder: 'Search shop, item, person, date or amount', 'aria-label': 'Search bills', value: state.search, oninput: (e) => { state.search = e.target.value; show(state.search); } }),
     count, results)];
 }
@@ -414,6 +416,7 @@ function billForm(bill) {
       bill?.photoId && h('a', { href: `/api/photos/${bill.photoId}`, target: '_blank', rel: 'noopener' }, h('img', { class: 'photo', src: `/api/photos/${bill.photoId}`, alt: 'Photo of the bill' })),
       bill?.photoId && h('label', { class: 'check' }, removePhoto, 'Remove this photo'),
       field(bill?.photoId ? 'Replace photo' : 'Photo of the bill', photoInput),
+      bill && h('div', { class: 'row' }, h('button', { type: 'button', onclick: busy(() => downloadPdf(`bills-report?bill=${bill._id}`)) }, 'Download this bill as PDF')),
     ],
     save: async () => {
       const body = {
@@ -486,7 +489,7 @@ function viewInventory({ items, movements }) {
       h('div', { class: 'row' },
         h('button', { class: 'primary', onclick: () => pasteForm(items) }, 'Paste list'),
         h('button', { onclick: () => itemForm() }, 'Add item'),
-        h('button', { onclick: busy(downloadReport) }, 'Download PDF'))),
+        h('button', { onclick: busy(() => downloadPdf(`report?site=${state.site._id}&date=${state.date}`)) }, 'Download PDF'))),
     h('section', { class: 'card' }, h('h2', null, `In and out on ${showDay(state.date)}`),
       movements.length ? h('ul', { class: 'entries' }, movements.map((m) => h('li', null, h('button', { class: 'entry', onclick: () => movementForm(m) },
         h('span', null, h('span', { class: 'tag' }, m.kind === 'opening' ? 'Opening' : m.dir === 'in' ? 'In' : 'Out'), ` ${m.itemName}`, (m.person || m.note) && h('span', { class: 'muted small' }, ` · ${[m.person, m.note].filter(Boolean).join(' · ')}`)),
@@ -496,13 +499,35 @@ function viewInventory({ items, movements }) {
   ];
 }
 
-async function downloadReport() {
-  const res = await fetch(`/api/report?site=${state.site._id}&date=${state.date}`);
-  if (!res.ok) throw new Error('The PDF could not be made. Please try again.');
-  const url = URL.createObjectURL(await res.blob());
-  const filename = res.headers.get('content-disposition')?.match(/filename="([^"]+)"/)?.[1] ?? 'Inventory.pdf';
+async function downloadPdf(path) {
+  toast('Preparing the PDF…');
+  let res;
+  let file;
+  try {
+    res = await fetch(`/api/${path}`);
+    if (res.ok) file = await res.blob();
+  } catch {
+    throw new Error('The download was interrupted. Please try again.');
+  }
+  if (res.status === 401) return signedOut();
+  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? 'The PDF could not be made. Please try again.');
+  const url = URL.createObjectURL(file);
+  const filename = res.headers.get('content-disposition')?.match(/filename="([^"]+)"/)?.[1] ?? 'Deep-Enterprises.pdf';
   h('a', { href: url, download: filename }).click();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
+  toast('PDF downloaded');
+}
+
+function billsPdfForm() {
+  const from = h('input', { type: 'date' });
+  const to = h('input', { type: 'date' });
+  openForm({
+    title: 'Download bills as PDF', saveLabel: 'Download PDF',
+    body: [h('p', null, 'One PDF with a summary, then each bill with its items, who paid and its photo.'),
+      h('div', { class: 'fields' }, field('From', from), field('To', to)),
+      h('p', { class: 'muted small' }, 'Leave both dates empty to get every bill.')],
+    save: () => downloadPdf(`bills-report?site=${state.site._id}&from=${from.value}&to=${to.value}`),
+  });
 }
 
 function pasteForm(items) {

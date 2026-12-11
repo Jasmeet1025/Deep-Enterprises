@@ -2,11 +2,11 @@ import { Binary } from 'mongodb';
 import { changePassword, currentUser, login, logout } from './auth.js';
 import { getDb } from './db.js';
 import { HttpError, bad, day, id, list, money, number, oneOf, quantity, readJson, sendJson, text } from './http.js';
-import { inventoryReport } from './pdf.js';
+import { inventoryReport, writeBillsReport } from './pdf.js';
 import { itemKey, matchList } from './stock.js';
 
 const TYPES = ['consumable', 'asset'];
-const PHOTO_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const PHOTO_TYPES = ['image/jpeg', 'image/png']; // the only kinds the PDF can show
 
 // Run by "npm run db:setup", not on every request, because it is slow.
 export function ensureIndexes(db) {
@@ -373,6 +373,48 @@ async function snapshot(db, user, siteValue, dateValue) {
   return { ...data, bills, income, items, movements, summary: summarise(bills, income, repayments) };
 }
 
+// ---- PDF downloads ----
+
+const fileSafe = (name) => name.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '');
+
+function pdfHeaders(res, filename) {
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}.pdf"`);
+  res.setHeader('Cache-Control', 'no-store');
+}
+
+async function billsReport(db, res, query) {
+  const loadPhoto = async (_id) => {
+    const photo = await db.collection('photos').findOne({ _id });
+    return photo ? Buffer.from(photo.data.buffer) : null;
+  };
+  if (query.get('bill')) {
+    const bill = await mustFind(db, 'bills', id(query.get('bill')), 'Bill');
+    const site = await mustFind(db, 'sites', bill.siteId, 'Site');
+    pdfHeaders(res, ['Bill', bill.date, fileSafe(bill.vendor || bill.category)].filter(Boolean).join('-'));
+    return writeBillsReport(res, { site, bills: [bill], loadPhoto });
+  }
+
+  const site = await siteFrom(db, query.get('site'));
+  const from = query.get('from') ? day(query.get('from'), 'From date') : '';
+  const to = query.get('to') ? day(query.get('to'), 'To date') : '';
+  if (from && to && from > to) throw bad('The From date is after the To date');
+  const [all, repayments] = await Promise.all([entriesFor(db, 'bills', site._id), entriesFor(db, 'repayments', site._id)]);
+  const bills = all.filter((b) => (!from || b.date >= from) && (!to || b.date <= to));
+  if (!bills.length) throw bad('There are no bills in that period');
+  const allBills = !from && !to;
+  const show = (d) => d.split('-').reverse().join('/');
+  const { people, incomplete } = summarise(bills, [], allBills ? repayments : []);
+  pdfHeaders(res, ['Bills', fileSafe(site.name) || 'site', from && `from-${from}`, to && `to-${to}`].filter(Boolean).join('-'));
+  return writeBillsReport(res, {
+    site, bills: bills.toReversed(), loadPhoto,
+    overview: {
+      allBills, people, incomplete,
+      period: allBills ? 'All dates' : [from && `from ${show(from)}`, to && `to ${show(to)}`].filter(Boolean).join(' '),
+    },
+  });
+}
+
 // ---- Routing ----
 
 async function route(db, req, res, method, parts, query, context) {
@@ -494,13 +536,11 @@ async function route(db, req, res, method, parts, query, context) {
     const date = day(query.get('date'));
     const [stock, movements] = await Promise.all([stockOn(db, site._id, date), movementsOn(db, site._id, date)]);
     const pdf = await inventoryReport({ site, date, stock, movements });
-    const slug = site.name.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '') || 'site';
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="Inventory-${slug}-${date}.pdf"`);
-    res.setHeader('Cache-Control', 'no-store');
+    pdfHeaders(res, `Inventory-${fileSafe(site.name) || 'site'}-${date}`);
     res.end(pdf);
     return undefined;
   }
+  if (is('GET', 'bills-report')) return billsReport(db, res, query);
 
   throw new HttpError(404, 'Not found');
 }
@@ -523,6 +563,12 @@ export async function handle(req, res) {
     });
     sendJson(res, 200, { result, data });
   } catch (err) {
+    if (res.headersSent) {
+      // Part of a PDF has already gone out. Cut it off so it is not mistaken for a complete file.
+      console.error(err);
+      res.destroy();
+      return;
+    }
     if (err instanceof HttpError) return sendJson(res, err.status, { error: err.message });
     if (err?.code === 11000 && err.keyPattern?.requestId) return sendJson(res, 409, { error: 'This was already saved. Close the form to see it.' });
     if (err?.code === 11000) return sendJson(res, 400, { error: 'Something with that name already exists' });

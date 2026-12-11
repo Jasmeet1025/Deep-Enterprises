@@ -2,7 +2,7 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "regions": ["bom1"],
   "functions": {
-    "api/index.js": { "includeFiles": "assets/fonts/**", "maxDuration": 30 }
+    "api/index.js": { "includeFiles": "assets/fonts/**", "maxDuration": 60 }
   },
   "rewrites": [
     { "source": "/api/:path*", "destination": "/api/index?__path=:path*" }
